@@ -3,14 +3,12 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <tls.h>
 #include <unistd.h>
-
-#define NUM_CONNS 10
-#define MAX_RESPS 10000
 
 int inet_resolve(struct sockaddr_in *out, const char *hostname, const char *port);
 int tls_connect_nonblock(struct tls *ctx, struct tls_config *config, struct sockaddr_in *addr, const char *servername);
@@ -23,20 +21,23 @@ enum state {
 };
 
 int main(int argc, char *argv[]) {
-	int		   fds[NUM_CONNS]   = {};
-	int		   off[NUM_CONNS]   = {};
-	enum state	   sta[NUM_CONNS]   = {};
-	struct tls	  *tls[NUM_CONNS]   = {};
-	int		   match[NUM_CONNS] = {};
-	char		   needle[]	    = "HTTP/1.1";
-	char		   needle_len	    = strlen(needle);
-	struct sockaddr_in addr		    = {};
-	struct tls_config *config	    = NULL;
-	char		   req[1024]	    = {};
-	int		   req_len	    = 0;
-	char		   discard[32768]   = {};
+	int		  *fds		  = NULL;
+	int		  *off		  = NULL;
+	enum state	  *sta		  = NULL;
+	struct tls	 **tls		  = NULL;
+	int		  *match	  = NULL;
+	char		   needle[]	  = "HTTP/1.1";
+	char		   needle_len	  = strlen(needle);
+	struct sockaddr_in addr		  = {};
+	struct tls_config *config	  = NULL;
+	char		   req[1024]	  = {};
+	int		   req_len	  = 0;
+	char		   discard[32768] = {};
 	char		  *hostname;
 	char		  *port;
+	int		   nreqs  = 0;
+	int		   nconns = 1;
+	int		   opt;
 	int		   stat_connects   = 0;
 	int		   stat_handshakes = 0;
 	int		   stat_requests   = 0;
@@ -44,15 +45,35 @@ int main(int argc, char *argv[]) {
 	int		   stat_closes	   = 0;
 	unsigned long	   time_start	   = 0;
 
-	if (argc != 3) {
-		printf("usage: wimp <hostname> <port>\n");
-		return 0;
+	while ((opt = getopt(argc, argv, "n:c:")) != -1) {
+		switch (opt) {
+		case 'n':
+			nreqs = atoi(optarg);
+			break;
+		case 'c':
+			nconns = atoi(optarg);
+			break;
+		default:
+			fprintf(stderr, "usage: wimp [-n reqs] [-c conns] <hostname> <port>\n");
+			return 1;
+		}
 	}
 
-	hostname = argv[1];
-	port	 = argv[2];
-	req_len	 = snprintf(req, sizeof(req), "GET / HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n", hostname);
+	if (optind + 2 != argc) {
+		printf("usage: wimp [-n reqs] [-c conns] <hostname> <port>\n");
+		return 1;
+	}
 
+	hostname = argv[optind];
+	port	 = argv[optind + 1];
+
+	fds   = calloc(nconns, sizeof(*fds));
+	off   = calloc(nconns, sizeof(*off));
+	sta   = calloc(nconns, sizeof(*sta));
+	tls   = calloc(nconns, sizeof(*tls));
+	match = calloc(nconns, sizeof(*match));
+
+	req_len = snprintf(req, sizeof(req), "GET / HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n", hostname);
 	if (req_len >= sizeof(req)) {
 		fprintf(stderr, "hostname too long\n");
 		return -1;
@@ -68,7 +89,7 @@ int main(int argc, char *argv[]) {
 		return -1;
 	}
 
-	for (int i = 0; i < NUM_CONNS; i++) {
+	for (int i = 0; i < nconns; i++) {
 		tls[i] = tls_client();
 	}
 
@@ -80,8 +101,9 @@ int main(int argc, char *argv[]) {
 
 	time_start = time(NULL);
 
-	for (;;) {
-		for (int i = 0; i < NUM_CONNS; i++) {
+	int running = 1;
+	while (running) {
+		for (int i = 0; i < nconns; i++) {
 			switch (sta[i]) {
 			case STATE_CONNECT: {
 				fds[i] = tls_connect_nonblock(tls[i], config, &addr, hostname);
@@ -117,11 +139,9 @@ int main(int argc, char *argv[]) {
 								stat_responses++;
 								match[i] = 0;
 
-#ifdef MAX_RESPS
-								if (stat_responses == MAX_RESPS) {
-									return 0;
+								if (nreqs > 0 && stat_responses == nreqs) {
+									running = 0;
 								}
-#endif
 							}
 						} else {
 							match[i] = 0;
@@ -142,7 +162,6 @@ int main(int argc, char *argv[]) {
 					off[i] = 0;
 					stat_requests++;
 				}
-
 			} break;
 			case STATE_CLOSE: {
 				tls_close(tls[i]);
@@ -172,10 +191,8 @@ int main(int argc, char *argv[]) {
 			printf("closes:     %-7d\n", stat_closes);
 		}
 
-		usleep(1000);
+		// usleep(1000);
 	}
-
-	printf("bye!\n");
 }
 
 int inet_resolve(struct sockaddr_in *out, const char *hostname, const char *port) {
